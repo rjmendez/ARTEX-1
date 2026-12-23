@@ -2025,7 +2025,7 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			}
 			return t.grantCapabilities(a.Grants, node, iid, true, a.Summary, pidList(a.AssetIDs))
 		}
-		input := db.RecordFindingInput{TaskID: t.taskID, ExplorationID: t.ts.ID(), IntentID: pid(a.IntentID), VulnClass: a.VulnClass, Name: a.Name, Severity: a.Severity, Summary: a.Summary, Evidence: a.Evidence, Worker: t.worker, AssetIDs: pidList(a.AssetIDs), Counterevidence: a.Counterevidence, ConfidenceRationale: a.ConfidenceRationale}
+		input := db.RecordFindingInput{TaskID: t.taskID, ExplorationID: t.ts.ID(), IntentID: pid(a.IntentID), VulnClass: a.VulnClass, Name: a.Name, Severity: a.Severity, Summary: a.Summary, Evidence: a.Evidence, Worker: t.worker, AssetIDs: pidList(a.AssetIDs), Counterevidence: a.Counterevidence, ConfidenceRationale: a.ConfidenceRationale, EvidenceProvenance: t.findingEvidenceProvenance(a.Evidence, pid(a.IntentID))}
 		// Advisory dedup (agent/triage.go): a decision model answers "same defect as
 		// an already registered finding?" in one small request instead of a
 		// main-model turn. A confident duplicate is not registered a second time —
@@ -2104,11 +2104,12 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		}
 		result := struct {
 			*db.RecordedFinding
-			EvidenceStatus string `json:"evidence_status"`
-			EvidenceNote   string `json:"evidence_note,omitempty"`
+			EvidenceStatus     string `json:"evidence_status"`
+			EvidenceNote       string `json:"evidence_note,omitempty"`
+			EvidenceProvenance string `json:"evidence_provenance"`
 
 			CapabilityGrants []map[string]any `json:"capability_grants,omitempty"`
-		}{RecordedFinding: recorded, EvidenceStatus: "bound", CapabilityGrants: granted}
+		}{RecordedFinding: recorded, EvidenceStatus: "bound", EvidenceProvenance: input.EvidenceProvenance, CapabilityGrants: granted}
 		if len(recorded.Traffic.Bindings) == 0 {
 			result.EvidenceStatus = "not_bound"
 			result.EvidenceNote = "Finding saved without bound traffic (recorded and visible, but cannot close a goal via prove_goal until verified traffic matching its asset is bound). The reporter agent binds matching HTTP traffic asynchronously (check get_finding_traffic), or traffic can be bound on the findings page; do not call bind_finding_traffic (reporter-only) and do not create the finding again. For non-HTTP goals, prove the goal with an observed tool_output fact tied to a recorded tool_result or an operator_input fact backed by a recorded operator message."
@@ -2257,6 +2258,47 @@ func factQuotedLines(evidence string) (lines []string, ok bool) {
 		lines = append(lines, line)
 	}
 	return lines, len(lines) <= factEvidenceMaxLines
+}
+
+// findingEvidenceOracleVerified and findingEvidenceModelAsserted are the two
+// provenance tiers recorded on a finding's evidence text. They are informational:
+// unlike a fact's provenance, this tier does NOT change prove_goal's existing
+// finding gate — VerifyFindingProofForNode's server-verified bound-traffic check
+// remains the sole oracle that can close a goal with a finding (#124, P4.3).
+// What it fixes: before this, a finding's free-text evidence carried no signal
+// at all of whether it was tied to anything the server could check, so a
+// fabricated PoC description was stored and surfaced identically to one that
+// quoted real tool output.
+const (
+	findingEvidenceOracleVerified = "oracle_verified"
+	findingEvidenceModelAsserted  = "model_asserted"
+)
+
+// findingEvidenceProvenance reuses the fact verbatim-quote check (#124 row 1,
+// factProvenance's source=tool_output branch) against a finding's evidence
+// text: oracle_verified only when every substantive line is a verbatim quote
+// of one recorded tool_result of this intent, none of it echoed from a tool's
+// input, and nothing of it is left unaccounted for. Anything else — no intent,
+// no exploration store, too many/too few lines, a paraphrase, or text that
+// only appears in a tool's input — is model_asserted: the model's own claim,
+// not yet tied to anything the server can verify.
+func (t *ToolSet) findingEvidenceProvenance(evidence string, intent int64) string {
+	if intent <= 0 || t.ts == nil {
+		return findingEvidenceModelAsserted
+	}
+	lines := factEvidenceLines(evidence)
+	if len(lines) == 0 {
+		return findingEvidenceModelAsserted
+	}
+	quoted, fits := factQuotedLines(evidence)
+	if !fits {
+		return findingEvidenceModelAsserted
+	}
+	_, _, ok, echoed, incomplete, err := t.ts.ToolResultActivityContainingEvidence(intent, lines, quoted)
+	if err != nil || echoed || incomplete || !ok {
+		return findingEvidenceModelAsserted
+	}
+	return findingEvidenceOracleVerified
 }
 
 // factProvenance can identify an activity in this intent. A shared-recorder
