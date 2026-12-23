@@ -424,7 +424,12 @@ type RecordFindingInput struct {
 	TaskID, ExplorationID, IntentID                      int64
 	VulnClass, Name, Severity, Summary, Evidence, Worker string
 	Counterevidence, ConfidenceRationale                 string // optional; "" = not given
-	AssetIDs                                             []int64
+	// EvidenceProvenance is "oracle_verified" (Evidence verbatim-quotes a
+	// recorded tool_result of IntentID) or "model_asserted" (anything else).
+	// Informational only: it does not gate prove_goal, which still relies
+	// solely on VerifyFindingProofForNode's bound-traffic check for findings.
+	EvidenceProvenance string
+	AssetIDs           []int64
 }
 
 type RecordedFinding struct {
@@ -469,7 +474,7 @@ func RecordFindingTx(ctx context.Context, tx *sql.Tx, in RecordFindingInput, pre
 	// the notification channels compare it exactly.
 	in.Severity = strings.ToLower(strings.TrimSpace(in.Severity))
 	in.Name = ResolveFindingName(in.Name, in.Summary, in.VulnClass)
-	payload, _ := json.Marshal(map[string]any{"vulnclass": in.VulnClass, "name": in.Name, "severity": in.Severity, "summary": in.Summary, "evidence": map[string]any{"by": in.Worker, "poc": in.Evidence}})
+	payload, _ := json.Marshal(map[string]any{"vulnclass": in.VulnClass, "name": in.Name, "severity": in.Severity, "summary": in.Summary, "evidence": map[string]any{"by": in.Worker, "poc": in.Evidence}, "evidence_provenance": in.EvidenceProvenance})
 	out := &RecordedFinding{}
 	if err := tx.QueryRow(`INSERT INTO exploration_nodes(exploration_id,kind,payload,priority,state,origin)
 VALUES($1,'finding',$2,9,'confirmed',$3) RETURNING id`, in.ExplorationID, string(payload), in.Worker).Scan(&out.NodeID); err != nil {
