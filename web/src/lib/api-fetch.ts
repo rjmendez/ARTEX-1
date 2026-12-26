@@ -61,7 +61,9 @@ export async function apiFetch(path: string, init?: RequestInit): Promise<Respon
   if (r.status === 401) {
     // /auth/login answers 401 for bad credentials; every other 401 is an
     // expired session. A wrong current password on change-password is a 403.
-    if (path === "/auth/login") {
+    if (path === "/auth/login" || path === "/auth/sso") {
+      // /auth/sso 401 = no Cloudflare Access session; the login page falls back
+      // to the password form rather than treating it as an expired session.
       throw new ApiError(await errorMessage(r, t("Unauthorized")), 401);
     }
     clearSession();

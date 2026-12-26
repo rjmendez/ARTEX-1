@@ -70,6 +70,8 @@ type Server struct {
 	execPriv      ExecPrivilege // identity agent processes run under; zero keeps the server's own
 	isolation     IsolationStatus
 	sandboxMode   string
+	accessSSO     *AccessSSO    // Cloudflare Access SSO verifier; nil disables SSO
+	ssoUsers      ssoUserStore  // user store for SSO provisioning; nil uses m.pg
 	sandboxClient SandboxClient // result of the startup isolation self-test (isolation.go); zero when not run
 
 	chatBridges *chatBridgeRunner // inbound chat bridges (issue #5); nil without PostgreSQL
@@ -1132,6 +1134,7 @@ func (s *Server) apiRoutes() *apiMux {
 	s.handle(mux, "POST /api/auth/login", perm.Public, s.authLogin)
 	s.handle(mux, "POST /api/auth/change-password", perm.Public, s.authChangePassword)
 	s.handle(mux, "POST /api/auth/logout", perm.Public, s.authLogout)
+	s.handle(mux, "POST /api/auth/sso", perm.Public, s.authSSO)
 	s.handle(mux, "GET /api/me", perm.Authenticated, s.me)
 
 	s.handle(mux, "GET /api/health", perm.Public, s.health)

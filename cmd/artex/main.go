@@ -226,6 +226,16 @@ func run() int {
 	for _, p := range trusted {
 		trustedAddrs = append(trustedAddrs, p.String())
 	}
+	// Cloudflare Access SSO: when a team domain and application AUD are set,
+	// POST /api/auth/sso exchanges a verified Access assertion for a session.
+	accessSSO, err := server.NewAccessSSO(os.Getenv("ARTEX_ACCESS_TEAM_DOMAIN"), os.Getenv("ARTEX_ACCESS_AUD"), os.Getenv("ARTEX_ACCESS_PROVIDER"))
+	if err != nil {
+		slog.Error("[config] invalid ARTEX_ACCESS_* settings", "err", err)
+		return 1
+	}
+	if accessSSO != nil {
+		slog.Info("[auth] Cloudflare Access SSO enabled", "issuer", accessSSO.Issuer())
+	}
 	frameAncestors, err := server.ParseFrameAncestors(os.Getenv("ARTEX_FRAME_ANCESTORS"))
 	if err != nil {
 		slog.Error("[config] invalid ARTEX_FRAME_ANCESTORS", "err", err)
@@ -345,7 +355,7 @@ func run() int {
 		server.LogSandboxOffBanner()
 	}
 
-	srv := server.New(ctx, mgr, skillDir, *dataDir, keyDir, server.WithSecretScrub(), server.WithTrustedProxies(trusted), server.WithFrameAncestors(frameAncestors), server.WithExecPrivilege(priv), server.WithIsolationStatus(isolation), server.WithSharedBrowser(*sharedBrowser), server.WithSharedBrowserHeaded(*sharedBrowserHeaded), server.WithSharedBrowserLockTimeout(*sharedBrowserLockTimeout), server.WithSandbox(sandboxClient, sandboxCfg.Mode))
+	srv := server.New(ctx, mgr, skillDir, *dataDir, keyDir, server.WithSecretScrub(), server.WithTrustedProxies(trusted), server.WithFrameAncestors(frameAncestors), server.WithExecPrivilege(priv), server.WithIsolationStatus(isolation), server.WithSharedBrowser(*sharedBrowser), server.WithSharedBrowserHeaded(*sharedBrowserHeaded), server.WithSharedBrowserLockTimeout(*sharedBrowserLockTimeout), server.WithSandbox(sandboxClient, sandboxCfg.Mode), server.WithAccessSSO(accessSSO))
 	// ReadTimeout bounds how long the request headers and body may take to arrive.
 	// It does not limit how long a handler runs, so an event stream stays open.
 	// WriteTimeout is left unset: a write deadline would cut that stream.
