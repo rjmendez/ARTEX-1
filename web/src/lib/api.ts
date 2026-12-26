@@ -425,6 +425,10 @@ export const api = {
   // ---- auth ----
   authStatus: () => get<{ initialized: boolean }>("/auth/status"),
   login: (username: string, password: string) => post<{ token: string }>("/auth/login", { username, password }),
+  // ssoLogin exchanges the Cloudflare Access assertion (added by the edge to
+  // every proxied request) for an ARTEX session token. 401 means no Access
+  // session; 404 means SSO is not configured.
+  ssoLogin: () => post<{ token: string }>("/auth/sso", {}),
   initPassword: (password: string, setupToken: string) =>
     post<{ token: string }>("/auth/init", { password, setup_token: setupToken }),
   changePassword: (oldPassword: string, newPassword: string) =>

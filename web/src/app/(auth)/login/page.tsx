@@ -52,13 +52,24 @@ export default function LoginPage() {
       window.location.replace("/function/tasks");
       return;
     }
+    // Try Cloudflare Access SSO first: behind Access the edge attaches a verified
+    // assertion to every request, so a contributor is signed in without a password.
+    // On no/!invalid Access session (or SSO disabled) fall back to the password form.
     api
-      .authStatus()
-      .then(({ initialized }) => {
-        if (!initialized) router.replace("/setup");
+      .ssoLogin()
+      .then(({ token }) => {
+        auth.setToken(token);
+        window.location.replace("/function/tasks");
       })
-      .catch(() => dispatch({ type: "statusCheckFailed", error: t("Unable to connect to the backend service") }))
-      .finally(() => dispatch({ type: "statusChecked" }));
+      .catch(() =>
+        api
+          .authStatus()
+          .then(({ initialized }) => {
+            if (!initialized) router.replace("/setup");
+          })
+          .catch(() => dispatch({ type: "statusCheckFailed", error: t("Unable to connect to the backend service") }))
+          .finally(() => dispatch({ type: "statusChecked" })),
+      );
   }, [router]);
 
   async function handleSubmit(e: React.FormEvent) {
