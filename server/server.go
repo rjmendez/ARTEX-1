@@ -408,6 +408,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		}
 		go s.evidenceStore().RunGC(s.ctx)
 		go s.runTrafficRetention(s.ctx)
+		go s.runDataRetention(s.ctx)  // rolling retention for high-volume working-state/telemetry tables (never llm_usage)
 		s.seedPythonInterpreter()     // custom script tool: detect the python interpreter at boot and store it (only when empty)
 		go newScheduler(s).Run(s.ctx) // P3 trigger scheduling (scheduled/finding/goal events), custom agents only
 		// Vulnerability IM push delivery engine. Sits beside the Scheduler but independent: push latency demands (3s)
@@ -1287,6 +1288,7 @@ func (s *Server) apiRoutes() *apiMux {
 	s.handle(mux, "DELETE /api/traffic/hosts", perm.Authenticated, s.deleteTrafficHosts)
 	s.handle(mux, "DELETE /api/traffic/all", perm.Authenticated, s.deleteAllTraffic)
 	s.handle(mux, "POST /api/traffic/retention/run", perm.Authenticated, s.pruneTrafficRetention)
+	s.handle(mux, "POST /api/data/retention/run", perm.Authenticated, s.pruneDataRetention)
 	s.handle(mux, "GET /api/traffic/exchange", perm.Authenticated, s.getTrafficExchange)
 	s.handle(mux, "GET /api/traffic/stream", perm.Authenticated, s.getTrafficStream)
 	s.handle(mux, "GET /api/traffic/blob", perm.Authenticated, s.getTrafficBlob)
@@ -4882,28 +4884,30 @@ func (s *Server) settingsPayload() map[string]any {
 	}
 	limits := notifyLimits(s.m.pg)
 	return map[string]any{
-		"traffic_capture":          s.m.TrafficEnabled(),
-		"traffic_retention_days":   trafficRetentionDays(s.m.pg),
-		"agent_traffic_binding":    boolSettingOrFailClosed(s.m.pg, settingAgentTrafficBinding, defaultAgentTrafficBinding),
-		"triage_profile_id":        s.triageProfileID(),
-		"triage_min_confidence":    s.triageMinConfidence(),
-		"llm_record":               s.m.LLMRecordEnabled(),
-		"web_search_enabled":       on,
-		"web_search_backend":       backend,
-		"brave_key_set":            strings.TrimSpace(braveKey) != "",
-		"tavily_key_set":           strings.TrimSpace(tavilyKey) != "",
-		"keenable_key_set":         strings.TrimSpace(keenableKey) != "",
-		"web_search_proxy":         maskedSecret(proxy), // proxies may carry user:pass: masked when set, "" = direct
-		"web_search_proxy_set":     proxy != "",
-		"global_proxy":             maskedSecret(globalProxy), // global egress proxy, masked when set, "" = direct
-		"global_proxy_set":         globalProxy != "",
-		"global_proxy_pool_entry":  poolEntry,                   // {id,label} of the active pool entry, null when set by hand or direct
-		"proxy_check_url":          maskedSecret(proxyCheckURL), // echo URL for the pool health check, masked when set (a path or query can hold a token), "" = reachability only
-		"proxy_check_url_set":      proxyCheckURL != "",
-		"python_interpreter":       strings.TrimSpace(pyStored), // user/auto-set value (empty = use runtime detection)
-		"workers":                  s.m.Workers(),               // number of concurrent worker agents (default 3); applies to tasks started afterwards
-		"task_concurrency_enabled": concOn,                      // task concurrency cap switch (default off)
-		"task_concurrency_limit":   concLimit,                   // max simultaneously running tasks (default 5 when enabled)
+		"traffic_capture":              s.m.TrafficEnabled(),
+		"traffic_retention_days":       trafficRetentionDays(s.m.pg),
+		"side_question_retention_days": retentionDays(s.m.pg, settingSideQuestionRetentionDays, defaultSideQuestionRetentionDays),
+		"telemetry_retention_days":     retentionDays(s.m.pg, settingTelemetryRetentionDays, defaultTelemetryRetentionDays),
+		"agent_traffic_binding":        boolSettingOrFailClosed(s.m.pg, settingAgentTrafficBinding, defaultAgentTrafficBinding),
+		"triage_profile_id":            s.triageProfileID(),
+		"triage_min_confidence":        s.triageMinConfidence(),
+		"llm_record":                   s.m.LLMRecordEnabled(),
+		"web_search_enabled":           on,
+		"web_search_backend":           backend,
+		"brave_key_set":                strings.TrimSpace(braveKey) != "",
+		"tavily_key_set":               strings.TrimSpace(tavilyKey) != "",
+		"keenable_key_set":             strings.TrimSpace(keenableKey) != "",
+		"web_search_proxy":             maskedSecret(proxy), // proxies may carry user:pass: masked when set, "" = direct
+		"web_search_proxy_set":         proxy != "",
+		"global_proxy":                 maskedSecret(globalProxy), // global egress proxy, masked when set, "" = direct
+		"global_proxy_set":             globalProxy != "",
+		"global_proxy_pool_entry":      poolEntry,                   // {id,label} of the active pool entry, null when set by hand or direct
+		"proxy_check_url":              maskedSecret(proxyCheckURL), // echo URL for the pool health check, masked when set (a path or query can hold a token), "" = reachability only
+		"proxy_check_url_set":          proxyCheckURL != "",
+		"python_interpreter":           strings.TrimSpace(pyStored), // user/auto-set value (empty = use runtime detection)
+		"workers":                      s.m.Workers(),               // number of concurrent worker agents (default 3); applies to tasks started afterwards
+		"task_concurrency_enabled":     concOn,                      // task concurrency cap switch (default off)
+		"task_concurrency_limit":       concLimit,                   // max simultaneously running tasks (default 5 when enabled)
 		// LLM failover pool. Default off; when on, agents on the global active profile automatically
 		// switch to the next profile when the current one is unavailable. bind_fallback only matters when the pool is on (default off).
 		"llm_pool_enabled":       s.m.LLMPoolEnabled(),
@@ -4969,8 +4973,11 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		TrafficCapture      *bool `json:"traffic_capture"`
 		AgentTrafficBinding *bool `json:"agent_traffic_binding"`
 		// Traffic retention window in days; 0 keeps recorded traffic forever.
-		TrafficRetentionDays *int  `json:"traffic_retention_days"`
-		LLMRecord            *bool `json:"llm_record"` // LLM recording switch (default off); takes effect immediately, no agent rebuild needed
+		TrafficRetentionDays *int `json:"traffic_retention_days"`
+		// Data-retention windows in days; unset uses the built-in default (on), 0 disables that sweep.
+		SideQuestionRetentionDays *int  `json:"side_question_retention_days"`
+		TelemetryRetentionDays    *int  `json:"telemetry_retention_days"`
+		LLMRecord                 *bool `json:"llm_record"` // LLM recording switch (default off); takes effect immediately, no agent rebuild needed
 		// Web search. WebSearchEnabled/Backend toggle the tool + backend; BraveKey/TavilyKey/KeenableKey
 		// are optional — omit (null) to leave a stored key untouched, send "" to clear. The Keenable
 		// key is optional even when its backend is selected: empty uses the keyless public endpoint.
@@ -5098,6 +5105,18 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, fmt.Sprintf("traffic_retention_days must be between 0 and %d", maxTrafficRetentionDays))
 		return
 	}
+	for _, rf := range []struct {
+		name string
+		val  *int
+	}{
+		{"side_question_retention_days", req.SideQuestionRetentionDays},
+		{"telemetry_retention_days", req.TelemetryRetentionDays},
+	} {
+		if rf.val != nil && (*rf.val < 0 || *rf.val > maxRetentionDays) {
+			writeErr(w, 400, fmt.Sprintf("%s must be between 0 and %d", rf.name, maxRetentionDays))
+			return
+		}
+	}
 	if req.Workers != nil && *req.Workers <= 0 {
 		writeErr(w, 400, "workers must be >0")
 		return
@@ -5119,6 +5138,12 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.TrafficRetentionDays != nil {
 		values[settingTrafficRetentionDays] = strconv.Itoa(*req.TrafficRetentionDays)
+	}
+	if req.SideQuestionRetentionDays != nil {
+		values[settingSideQuestionRetentionDays] = strconv.Itoa(*req.SideQuestionRetentionDays)
+	}
+	if req.TelemetryRetentionDays != nil {
+		values[settingTelemetryRetentionDays] = strconv.Itoa(*req.TelemetryRetentionDays)
 	}
 	if req.TriageMinConfidence != nil {
 		values[settingTriageMinConfidence] = strconv.FormatFloat(*req.TriageMinConfidence, 'f', 3, 64)
