@@ -13,13 +13,15 @@ import (
 
 // Data retention prunes high-volume working-state and telemetry tables on a
 // rolling window so the database does not grow without bound. It never touches
-// the cost/accounting ledger (llm_usage) or bound finding evidence.
+// the cost/accounting ledger (llm_usage), the kind='result' token-metering
+// rows inside activity/conversation_activities, the activity of a non-terminal
+// task, or bound finding evidence (see db/data_retention.go for the guarantees).
 //
-// Windows are stored settings, adjustable at runtime like traffic retention.
-// An unset setting uses the built-in default (retention is on by default); an
-// explicit 0 disables that sweep; a present-but-invalid or out-of-range value
-// disables it — the safe failure mode for a destructive job, so a typo never
-// deletes at a rate the operator did not choose.
+// Windows are stored settings, adjustable at runtime through /api/settings like
+// traffic retention. An unset setting uses the built-in default (retention is
+// on by default); an explicit 0 disables that sweep; a present-but-invalid or
+// out-of-range value disables it — the safe failure mode for a destructive job,
+// so a typo never deletes at a rate the operator did not choose.
 const (
 	settingSideQuestionRetentionDays = "side_question_retention_days"
 	settingTelemetryRetentionDays    = "telemetry_retention_days"
@@ -65,8 +67,9 @@ func retentionCutoff(now time.Time, days int) time.Time {
 }
 
 // sweepDataRetention applies the configured windows once, returning rows
-// deleted per table. Each table is skipped when its window is 0. A failing
-// table is logged and skipped; the others still run.
+// deleted per table. Each table is skipped when its window is 0. A table whose
+// prune fails (or is cut short by the per-sweep deadline) still records the
+// rows it did delete and logs the error; the other tables still run.
 func (s *Server) sweepDataRetention(ctx context.Context, now time.Time) map[string]int64 {
 	out := map[string]int64{}
 	if s.m == nil || s.m.pg == nil {
@@ -76,10 +79,10 @@ func (s *Server) sweepDataRetention(ctx context.Context, now time.Time) map[stri
 
 	if days := retentionDays(pg, settingSideQuestionRetentionDays, defaultSideQuestionRetentionDays); days > 0 {
 		cutoff := retentionCutoff(now, days)
-		if n, err := pg.PruneSideQuestionSessions(ctx, cutoff, 0); err != nil {
-			slog.Error("[retention] sweep failed", "table", "side_question_sessions", "days", days, "err", err)
-		} else {
-			out["side_question_sessions"] = n
+		n, err := pg.PruneSideQuestionSessions(ctx, cutoff, 0)
+		out["side_question_sessions"] = n
+		if err != nil {
+			slog.Error("[retention] sweep partial/failed", "table", "side_question_sessions", "days", days, "deleted", n, "err", err)
 		}
 	}
 
@@ -95,10 +98,10 @@ func (s *Server) sweepDataRetention(ctx context.Context, now time.Time) map[stri
 			{"conversation_activities", pg.PruneConversationActivities},
 			{"activity", pg.PruneActivity},
 		} {
-			if n, err := t.fn(ctx, cutoff, 0); err != nil {
-				slog.Error("[retention] sweep failed", "table", t.name, "days", days, "err", err)
-			} else {
-				out[t.name] = n
+			n, err := t.fn(ctx, cutoff, 0)
+			out[t.name] = n
+			if err != nil {
+				slog.Error("[retention] sweep partial/failed", "table", t.name, "days", days, "deleted", n, "err", err)
 			}
 		}
 	}
@@ -126,6 +129,13 @@ func (s *Server) runDataRetention(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
 	}
+	if s.m != nil && s.m.pg != nil {
+		// Surface the effective windows once, before the first sweep deletes
+		// anything, so default-on behaviour is visible in the log.
+		slog.Info("[retention] data retention active",
+			"side_question_days", retentionDays(s.m.pg, settingSideQuestionRetentionDays, defaultSideQuestionRetentionDays),
+			"telemetry_days", retentionDays(s.m.pg, settingTelemetryRetentionDays, defaultTelemetryRetentionDays))
+	}
 	s.sweepDataRetentionBounded(ctx, time.Now())
 	ticker := time.NewTicker(dataRetentionInterval)
 	defer ticker.Stop()
@@ -139,8 +149,8 @@ func (s *Server) runDataRetention(ctx context.Context) {
 	}
 }
 
-// pruneDataRetention runs the configured sweep now (a Settings-page "Prune
-// now") and reports rows removed per table.
+// pruneDataRetention runs the configured sweep now (the manual-run endpoint
+// POST /api/data/retention/run) and reports rows removed per table.
 func (s *Server) pruneDataRetention(w http.ResponseWriter, r *http.Request) {
 	if s.m == nil || s.m.pg == nil {
 		writeErr(w, 404, "database unavailable")
