@@ -2344,6 +2344,26 @@ const (
 
 var factSources = []string{factSourceTargetResponse, factSourceToolOutput, factSourceThirdPartyIntel, factSourceOperatorInput, factSourceInference}
 
+// staticAnalysisTools are offline reverse-engineering tools whose tool_result is
+// the analyzer's own output about an artifact the operator supplied, never bytes
+// a live network target returned. record_fact reclassifies a target_response fact
+// to tool_output when its evidence quotes one of these verbatim (reclassifyStatic
+// / evidenceQuotesStaticAnalysisToolResult): #124's fail-closed refusal of
+// target_response guards against a live target planting a goal-closing signal,
+// which a Ghidra decompilation or string dump cannot be. Network-facing tools
+// (traffic_*, network_access) are deliberately absent, so a fact grounded in
+// captured target traffic stays target_response and proves no goal. Keep this to
+// tools that never touch the network.
+var staticAnalysisTools = map[string]bool{
+	"ghidra_analyze":        true,
+	"ghidra_attack_surface": true,
+	"ghidra_decompile":      true,
+	"ghidra_functions":      true,
+	"ghidra_job":            true,
+	"ghidra_status":         true,
+	"ghidra_strings":        true,
+}
+
 // Fact provenance (#124, row 1): the source above is declared by the agent, so
 // on its own it cannot distinguish an observation from a claim. The server ties
 // each fact to a recorded activity of its intent and stores the result beside
@@ -2469,6 +2489,37 @@ func normalizeFactSource(s string) (string, error) {
 	return "", fmt.Errorf("source %q is not valid: use one of %s (omit it for inference)", s, strings.Join(factSources, ", "))
 }
 
+// evidenceQuotesStaticAnalysisToolResult reports whether evidence quotes, verbatim,
+// a recorded tool_result of this intent produced by a static-analysis tool
+// (staticAnalysisTools). It reuses the exact tie the tool_output provenance path
+// uses — every evidence line in one tool_result, none echoed from a tool input —
+// so a fact it accepts is guaranteed to pass factProvenance's tool_output branch
+// and the prove_goal gate's independent re-check. It returns false for a live
+// target's traffic, a paraphrase, or any evidence a tool_result does not hold
+// verbatim.
+func (t *ToolSet) evidenceQuotesStaticAnalysisToolResult(evidence string, intent int64) bool {
+	if intent <= 0 || t.ts == nil {
+		return false
+	}
+	lines := factEvidenceLines(evidence)
+	if len(lines) == 0 {
+		return false
+	}
+	quoted, fits := factQuotedLines(evidence)
+	if !fits || len(quoted) == 0 {
+		return false
+	}
+	id, _, ok, echoed, incomplete, err := t.ts.ToolResultActivityContainingEvidence(intent, lines, quoted)
+	if err != nil || !ok || echoed || incomplete || id == 0 {
+		return false
+	}
+	acts, err := t.ts.ActivityByIDs([]int64{id})
+	if err != nil || len(acts) != 1 {
+		return false
+	}
+	return staticAnalysisTools[acts[0].Tool]
+}
+
 // recordOneFact writes one fact node and links it to the intent (intent->yields->fact).
 // defaultIntent is the default intent for batch mode (used when this item gives no
 // intent_id).
@@ -2498,6 +2549,17 @@ func (t *ToolSet) recordOneFactWithAudit(it factItem, defaultIntent int64) (int6
 		if err != nil || node == nil || node.Kind != db.KindIntent {
 			return 0, factNegationAudit{}, fmt.Errorf("intent_id must be an intent of this task (related-task intents are read-only)")
 		}
+	}
+	// Offline static-analysis output is a tool's own result, not a live target's
+	// response: a ghidra_* decompilation or string dump cannot be a signal the
+	// target planted (#124, F4, the reason target_response never proves a goal).
+	// When a target_response fact's evidence quotes such a tool_result of this
+	// intent verbatim, record it as tool_output so the same observation can prove
+	// a goal; factProvenance re-ties it below and the prove_goal gate re-verifies
+	// the quote independently. A fact grounded in captured target traffic
+	// (traffic_*, absent from staticAnalysisTools) stays target_response.
+	if source == factSourceTargetResponse && t.evidenceQuotesStaticAnalysisToolResult(it.Evidence, intent) {
+		source = factSourceToolOutput
 	}
 	// Tie the claim to recorded work before storing it (#124 row 1). A fact the
 	// server cannot corroborate loses the authority its declared source and
