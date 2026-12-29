@@ -51,11 +51,41 @@ func rsiHoldoutPerMille() int {
 	return v
 }
 
+// rsiLessonsPerCue reads the cue-space diversity cap from
+// ARTEX_RSI_LESSONS_PER_CUE: the most lessons per normalized cue allowed into an
+// injection selection, so one cue family cannot spend the whole budget. Unset or
+// empty means 1 (dedup to one lesson per cue). A value <= 0 disables the dedup
+// (every lesson kept); other values are the per-cue cap.
+func rsiLessonsPerCue() int {
+	raw := strings.TrimSpace(os.Getenv("ARTEX_RSI_LESSONS_PER_CUE"))
+	if raw == "" {
+		return 1
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil {
+		return 1
+	}
+	return v
+}
+
 // wireTaskLessons selects the lessons visible to a task and, in inject mode,
 // attaches the rendered block to the planner and worker. The block is
 // code-owned: it is appended after the rendered prompt and cannot be removed
 // by editing the prompt in the UI. Usage is logged in both modes so a later
 // comparison can tell which tasks saw which lessons.
+const (
+	// rsiLessonInjectMax is how many lessons the final injection selection keeps
+	// after outcome ranking and cue diversification.
+	rsiLessonInjectMax = 8
+	// rsiLessonPoolMax is how deep a candidate pool is fetched BEFORE ranking and
+	// diversification. The DB query orders by scope then support, so fetching only
+	// the final count would let the support order pre-decide the selection: a
+	// high-outcome or distinct-cue lesson sitting past the top rsiLessonInjectMax
+	// could never be promoted by OrderLessonsByOutcome or kept by DiversifyLessons.
+	// A deeper pool gives both passes room to work; it is one bounded query.
+	rsiLessonPoolMax = 64
+)
+
 func (s *Server) wireTaskLessons(t *Task, wk *agent.Worker, pl *agent.Planner) {
 	mode := rsiLessonsMode()
 	if mode == "off" || t == nil {
@@ -65,7 +95,7 @@ func (s *Server) wireTaskLessons(t *Task, wk *agent.Worker, pl *agent.Planner) {
 	if err != nil {
 		return
 	}
-	lessons, err := s.m.PG().TaskLessons(context.Background(), taskID, 8)
+	lessons, err := s.m.PG().TaskLessonsForInjection(context.Background(), taskID, rsiLessonPoolMax)
 	if err != nil {
 		log.Printf("[rsi] lesson selection failed for task %s: %v", t.ID, err)
 		return
@@ -83,10 +113,21 @@ func (s *Server) wireTaskLessons(t *Task, wk *agent.Worker, pl *agent.Planner) {
 	} else {
 		lessons = db.OrderLessonsByOutcome(lessons, scores, db.LessonOutcomeRetireBelow)
 	}
-	block, ids := db.RenderLessons(lessons, 1800)
-	if block == "" {
+	// Cue-space diversity: cap lessons per cue so the injected block (and the
+	// structured signal built from it) spans distinct cue families rather than
+	// repeating one. Applied after outcome ranking so the best lesson per cue is
+	// the one kept.
+	lessons = db.DiversifyLessons(lessons, rsiLessonsPerCue())
+	// Trim to the final injection count AFTER ranking and diversification, so the
+	// deep candidate pool only widened what the two passes could choose from, not
+	// how many lessons are injected/logged.
+	if len(lessons) > rsiLessonInjectMax {
+		lessons = lessons[:rsiLessonInjectMax]
+	}
+	if len(lessons) == 0 {
 		return
 	}
+	block, _ := db.RenderLessons(lessons, 1800)
 	// Lift experiment: in inject mode, deterministically hold a configured
 	// fraction of tasks out of injection — they are logged as shadow instead,
 	// so rsi/lift can later compare the injected and held-out arms' outcomes.
@@ -97,8 +138,10 @@ func (s *Server) wireTaskLessons(t *Task, wk *agent.Worker, pl *agent.Planner) {
 		effMode = "shadow"
 	}
 	if effMode == "inject" {
-		wk.SetLessonsBlock(block)
-		pl.SetLessonsBlock(block)
+		if block != "" {
+			wk.SetLessonsBlock(block)
+			pl.SetLessonsBlock(block)
+		}
 		// Structured path alongside the prose block (same inject gate): the planner
 		// reads the lessons' kind+cue in code to deprioritize candidate intents a
 		// prior lesson warns against and boost recommended ones. Built from the full
@@ -106,7 +149,21 @@ func (s *Server) wireTaskLessons(t *Task, wk *agent.Worker, pl *agent.Planner) {
 		// block for length still steers intent ranking.
 		pl.SetLessonSignal(agent.NewLessonSignal(lessons))
 	}
-	if err := s.m.PG().LogLessonUsage(context.Background(), taskID, ids, effMode); err != nil {
+	// Log every selected lesson that influenced the task — the full post-diversify
+	// selection, not only the lessons that fit the rendered prose block. The
+	// structured signal (SetLessonSignal) steers intent ranking from the FULL
+	// selection, so a lesson trimmed from the block for length still affects the
+	// task; logging only the rendered subset left those signal-only lessons out of
+	// rsi_lesson_usage entirely, so the outcome loop (LessonOutcomeScores →
+	// OrderLessonsByOutcome) could never score or retire them. Logging the full
+	// selection in both modes also keeps the inject and held-out (shadow) arms'
+	// usage sets comparable for the lift experiment, and records usage even when a
+	// non-empty selection renders to an empty block.
+	usageIDs := make([]int64, len(lessons))
+	for i, l := range lessons {
+		usageIDs[i] = l.ID
+	}
+	if err := s.m.PG().LogLessonUsage(context.Background(), taskID, usageIDs, effMode); err != nil {
 		log.Printf("[rsi] lesson usage log failed for task %s: %v", t.ID, err)
 	}
 }
