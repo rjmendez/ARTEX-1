@@ -1764,8 +1764,11 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 				return actool.Errorf("goal_id and evidence_id are required"), nil
 			}
 			goalNode, err := t.ts.GetNode(goal)
-			if err != nil || goalNode == nil || goalNode.Kind != db.KindGoal {
-				return actool.Errorf("goal_id must be a goal node of this task (related-task goals are read-only)"), nil
+			if err != nil || goalNode == nil {
+				return actool.Errorf(fmt.Sprintf("prove_goal refused: goal_id %d is not a node of this task — ids from linked/source tasks are read-only here. Pass a goal node id from this task's own goal list.", goal)), nil
+			}
+			if goalNode.Kind != db.KindGoal {
+				return actool.Errorf(fmt.Sprintf("prove_goal refused: goal_id %d is a %q node, not a goal. goal_id must be the objective you are closing; put the fact/finding id in evidence_id (you may have the two arguments reversed).", goal, goalNode.Kind)), nil
 			}
 			// An operator waiver is a human sign-off that settles the goal without
 			// verified evidence. The agent must not reopen it or relabel it met.
@@ -1774,8 +1777,11 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 			}
 			// Task-local only: evidence from a linked/source task must never close this task's goal.
 			evidenceNode, err := t.ts.GetNode(ev)
-			if err != nil || evidenceNode == nil || (evidenceNode.Kind != db.KindFact && evidenceNode.Kind != db.KindFinding) {
-				return actool.Errorf("evidence_id must be a fact/finding node of this task (evidence from linked tasks cannot close this task's goals)"), nil
+			if err != nil || evidenceNode == nil {
+				return actool.Errorf(fmt.Sprintf("prove_goal refused: evidence_id %d is not a node of this task — facts or findings from linked/source tasks cannot close this task's goals. Pass a fact (record_fact) or finding (report_finding) id from this task.", ev)), nil
+			}
+			if evidenceNode.Kind != db.KindFact && evidenceNode.Kind != db.KindFinding {
+				return actool.Errorf(fmt.Sprintf("prove_goal refused: evidence_id %d is a %q node, not a fact or finding. Only a fact or a finding can close a goal — an intent, goal, or digest id is not evidence. Use a fact id from list_facts or a finding id from list_findings.", ev, evidenceNode.Kind)), nil
 			}
 			// A fact proves a goal only when it was directly observed AND carries
 			// server-verified task-scoped provenance (#124, F5, #602): missing,
